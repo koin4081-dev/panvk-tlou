@@ -1,0 +1,120 @@
+name: panvk-ab-test
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - baseline
+          - claude-shared-tls
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: JimVulkan/mali-panvk
+          ref: v1.6.0
+
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r29
+
+      - name: Deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config glslang-tools llvm-18-dev libclang-18-dev clang-18 libclc-18-dev libllvmspirvlib-18-dev spirv-tools bison flex
+          pip install --break-system-packages "meson>=1.4" mako packaging pyyaml
+
+      - name: MEMTRACE patch
+        run: |
+          cat > /tmp/patch.py <<'EOF'
+          p = 'src/panfrost/lib/kmod/kbase_kmod.c'
+          s = open(p).read()
+          log = '''#include <stdio.h>
+          static uint64_t mt_total;
+          static void mt_log(int64_t d)
+          {
+             uint64_t now = __atomic_add_fetch(&mt_total, (uint64_t)d, __ATOMIC_RELAXED);
+             if ((now >> 28) != ((now - (uint64_t)d) >> 28) || d >= (64 << 20))
+                fprintf(stderr, "MEMTRACE total=%llu MiB delta=%lld KiB\\n",
+                        (unsigned long long)(now >> 20), (long long)(d / 1024));
+          }
+
+          static struct pan_kmod_bo *
+          kbase_kmod_bo_alloc('''
+          old = 'static struct pan_kmod_bo *\nkbase_kmod_bo_alloc('
+          assert s.count(old) == 1, ('alloc anchor', s.count(old))
+          s = s.replace(old, log)
+
+          a = s.index('kbase_kmod_bo_alloc(struct')
+          b = s.index('kbase_kmod_bo_free(struct')
+          f = s[a:b]
+          i = f.rindex('return &bo->base;')
+          s = s[:a] + f[:i] + 'mt_log((int64_t)bo->base.size);\\n   ' + f[i:] + s[b:]
+
+          old = 'container_of(bo, struct kbase_kmod_bo, base);\n\n   if (kbase_bo->exec) {'
+          new = 'container_of(bo, struct kbase_kmod_bo, base);\n\n   mt_log(-(int64_t)bo->size);\n\n   if (kbase_bo->exec) {'
+          assert s.count(old) == 1, ('free anchor', s.count(old))
+          s = s.replace(old, new)
+          open(p, 'w').write(s)
+          EOF
+          python3 /tmp/patch.py
+
+      - name: Claude shared TLS patch
+        if: matrix.variant == 'claude-shared-tls'
+        run: |
+          cat > /tmp/fix.py <<'EOF'
+          def sub(p, old, new):
+              s = open(p).read()
+              assert s.count(old) == 1, (p, old, s.count(old))
+              open(p, 'w').write(s.replace(old, new))
+
+          d = 'src/panfrost/vulkan/'
+          sub(d + 'panvk_device.h',
+              '   unsigned tiler_heap_next;\n',
+              '   unsigned tiler_heap_next;\n   struct panvk_priv_bo *shared_tls[32];\n')
+
+          sub(d + 'csf/panvk_vX_cmd_buffer.c',
+              '''      cmdbuf->state.tls.info.tls.ptr =
+                   panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
+          ''',
+              '''      unsigned i = util_logbase2_ceil(size);
+                struct panvk_priv_bo *bo = p_atomic_read(&dev->shared_tls[i]);
+                if (!bo) {
+                   VkResult result = panvk_priv_bo_create(
+                      dev, size,
+                      panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP),
+                      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &bo);
+                   if (result != VK_SUCCESS) {
+                      vk_command_buffer_set_error(&cmdbuf->vk, result);
+                      return;
+                   }
+                   struct panvk_priv_bo *old =
+                      p_atomic_cmpxchg(&dev->shared_tls[i], NULL, bo);
+                   if (old) {
+                      panvk_priv_bo_unref(bo);
+                      bo = old;
+                   }
+                }
+                cmdbuf->state.tls.info.tls.ptr = bo->addr.dev;
+          ''')
+          EOF
+          python3 /tmp/fix.py
+          sed -i 's/debugoptimized -Db_ndebug=true/release -Db_ndebug=true/' build.sh
+          sed -i 's/poll(&pfd, 1, busy ? 2 : 50)/ppoll(\&pfd, 1, \&(struct timespec){0, busy ? 500000 : 50000000}, NULL)/' src/panfrost/lib/kmod/kbase_kmod.c
+
+      - name: Build
+        run: ./build.sh "${{ steps.ndk.outputs.ndk-path }}"
+
+      - name: Upload variant
+        uses: actions/upload-artifact@v4
+        with:
+          name: panvk-${{ matrix.variant }}
+          path: dist/
+          if-no-files-found: error
+          
